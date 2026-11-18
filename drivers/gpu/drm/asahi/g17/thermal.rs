@@ -23,7 +23,7 @@
 //! and at shutdown. Below the engage temperature nothing is written.
 
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use kernel::{bindings, prelude::*};
 
 // fans.c: the SMC hwmon cell's fan requests and thermal zone reads, which have stubs where
@@ -31,6 +31,9 @@ use kernel::{bindings, prelude::*};
 extern "C" {
     fn asahi_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
     fn asahi_fans_request(dev: *mut c_void, permille: c_uint, min_step_rpm: c_uint) -> c_int;
+    fn asahi_fans_hotspot_described() -> bool;
+    fn asahi_fans_request_described(dev: *mut c_void, permille: c_uint, min_step_rpm: c_uint)
+        -> c_int;
 }
 
 /// SoC hotspot temperature computed by the SMC (registered as a thermal zone by the SMC driver):
@@ -109,8 +112,23 @@ const GPU_SLACK_PERCENT: i64 = 70;
 const CPU_HEAT_MARGIN_MC: i32 = 2000;
 const CPU_HEAT_FLOOR_SLACK_MW: i64 = 1000;
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     crate::module_parameters::m5_thermal_governor.value() & 1 != 0
+}
+
+/// Whether the device tree's SMC hwmon node describes what the hotspot fan assistance needs:
+/// the hotspot as the SoC die zone's only key and fans a policy may set, every writable fan
+/// among them (fans.c). Read from the device tree when the board is selected, so a disabled or
+/// missing hwmon node never arms the governor, whether or not its driver binds later.
+static HOTSPOT_FANS_DESCRIBED: AtomicBool = AtomicBool::new(false);
+
+/// Fan-only assistance: on wherever the SMC's device tree node describes fans a policy may set
+/// and the hotspot, and the host power budget controller (m5_thermal_governor bit 0) is not
+/// enabled. Whenever that controller is enabled it owns the fans with its own curve, so the
+/// assistance never runs beside it; otherwise it leaves the firmware's power budget and CPU
+/// policy in control.
+pub(super) fn hotspot_fans_only() -> bool {
+    !enabled() && HOTSPOT_FANS_DESCRIBED.load(Ordering::Relaxed)
 }
 fn cpu_balance_enabled() -> bool {
     crate::module_parameters::m5_thermal_governor.value() & 4 != 0
@@ -122,8 +140,10 @@ fn fan_boost_enabled() -> bool {
 fn fan_curve_enabled() -> bool {
     crate::module_parameters::m5_thermal_governor.value() & 16 == 0
 }
+/// Whether the governor work runs for a busy GPU: for the budget controller or the fan
+/// assistance.
 pub(super) fn requested() -> bool {
-    enabled()
+    enabled() || hotspot_fans_only()
 }
 fn target_mc() -> i32 {
     let parameter = crate::module_parameters::m5_thermal_target_mc.value();
@@ -194,6 +214,11 @@ fn zone_temperature_mc(_provider: &SensorProvider, name: &CStr) -> Option<i32> {
 /// lookups and sensor reads may sleep.
 pub(crate) fn hotspot_temperature_mc() -> Option<i32> {
     let provider = SensorProvider::acquire()?;
+    if hotspot_fans_only() {
+        // The assistance reads only the input that selected it: the SoC die zone, whose one key
+        // is the hotspot. Without it the fans go back to the SMC.
+        return zone_temperature_mc(&provider, SOC_DIE_ZONE);
+    }
     zone_temperature_mc(&provider, J714_HOTSPOT_ZONE)
         .or_else(|| zone_temperature_mc(&provider, SOC_DIE_ZONE))
         .or_else(|| {
@@ -224,6 +249,8 @@ const FAN_CURVE_STEP_RPM: u32 = 150;
 /// Selects the board's thermal settings at probe; J714's until then.
 pub(crate) fn select_board(board: &super::fw::m5::initdata::Board) {
     FAN_CURVE_START_MC.store(board.fan_curve_start_mc, Ordering::Relaxed);
+    // SAFETY: a device tree lookup without arguments; called from probe, which may sleep.
+    HOTSPOT_FANS_DESCRIBED.store(unsafe { asahi_fans_hotspot_described() }, Ordering::Relaxed);
 }
 
 /// The permille of the fan range the curve asks for at hotspot `temp_mc`.
@@ -247,9 +274,23 @@ fn fan_curve_permille(temp_mc: i32, target_mc: i32) -> i32 {
 /// serializes with its unbinding). A fan whose target is within `min_step_rpm` of the new one
 /// keeps it. Returns the first fan's target rpm, 0 once handed back.
 fn request_fans(permille: u32, min_step_rpm: u32) -> Option<u32> {
-    let provider = SensorProvider::acquire()?;
+    let Some(provider) = SensorProvider::acquire() else {
+        // Unbinding restores the provider's fans.
+        return (permille == 0).then_some(0);
+    };
     // SAFETY: the provider lock keeps the device bound, as the request requires.
     let rpm = unsafe { asahi_fans_request(provider.0.cast(), permille, min_step_rpm) };
+    u32::try_from(rpm).ok()
+}
+
+/// [`request_fans`] for the hotspot fan assistance: the bound provider takes the request only
+/// when its own device tree node describes the assistance (fans.c), checked under the provider
+/// lock on every request, so a replaced provider is checked again.
+fn request_fans_described(permille: u32, min_step_rpm: u32) -> Option<u32> {
+    let provider = SensorProvider::acquire()?;
+    // SAFETY: the provider lock keeps the device and its node bound, as the request requires.
+    let rpm =
+        unsafe { asahi_fans_request_described(provider.0.cast(), permille, min_step_rpm) };
     u32::try_from(rpm).ok()
 }
 
@@ -259,6 +300,7 @@ fn request_fans(permille: u32, min_step_rpm: u32) -> Option<u32> {
 /// Released (automatic mode) when the governor releases or the GPU goes idle, after a hold.
 pub(crate) struct FanBoost {
     boosted: bool,
+    release_pending: bool,
     since_ns: u64,
     /// The fan target the curve last wrote (rpm), 0 while the fans are automatic.
     curve_rpm: u32,
@@ -266,7 +308,7 @@ pub(crate) struct FanBoost {
 
 impl FanBoost {
     const fn new() -> Self {
-        Self { boosted: false, since_ns: 0, curve_rpm: 0 }
+        Self { boosted: false, release_pending: false, since_ns: 0, curve_rpm: 0 }
     }
 
     /// Puts every fan in manual mode at `permille` of its minimum-to-maximum range, or back in
@@ -306,6 +348,45 @@ impl FanBoost {
     /// Applies one governor step's request. Called from the governor work without driver locks:
     /// SMC accesses sleep.
     fn apply(&mut self, want: bool, temp_mc: Option<i32>, now_ns: u64) {
+        if !enabled() {
+            if !hotspot_fans_only() {
+                // The device tree describes no fans for it.
+                self.release();
+                return;
+            }
+            // Only ever request the SMC's rated maximum or release the fans.
+            // A busy GPU starts assistance at the top of the existing curve.
+            // Hysteresis and the hold prevent rapid transitions between owners.
+            if self.release_pending {
+                self.release();
+                return;
+            }
+            let threshold = if self.boosted { FAN_CURVE_RELEASE_MC } else { FAN_CURVE_TOP_MC };
+            if want && temp_mc.is_some_and(|temp| temp >= threshold) {
+                self.since_ns = now_ns;
+                // Requested on every busy, hot step, not only the first: a fan already at its
+                // rated speed for this policy is left alone, and one the SMC took back (the
+                // hwmon cell was unbound and bound again between two such steps, which restores
+                // automatic mode) is set again. Steps in the hold do not request.
+                let step = if self.boosted { FAN_CURVE_STEP_RPM } else { 0 };
+                self.boosted = request_fans_described(1000, step).is_some();
+                if !self.boosted {
+                    // No provider, or a later fan refused after an earlier one accepted.
+                    // Drop any partial request before retrying on the next tick.
+                    self.release_pending = !self.set(false);
+                }
+            } else if self.boosted && (temp_mc.is_none()
+                || now_ns.saturating_sub(self.since_ns) >= FAN_HOLD_NS)
+            {
+                // A lost hotspot reading ends the boost at once rather than after the hold:
+                // without the input that started it, the SMC's own policy owns the fans. A step
+                // that finds no provider (an unbound hwmon cell) reads no hotspot either, so a
+                // provider gap ends the boost the same way, and a new one starts at
+                // FAN_CURVE_TOP_MC.
+                self.release();
+            }
+            return;
+        }
         if !fan_boost_enabled() {
             if fan_curve_enabled() {
                 self.apply_curve(want, temp_mc, target_mc(), now_ns);
@@ -329,7 +410,8 @@ impl FanBoost {
     }
 
     pub(crate) fn release(&mut self) {
-        if self.boosted && self.set(false) {
+        if self.boosted || self.release_pending {
+            self.release_pending = !self.set(false);
             self.boosted = false;
         }
         if self.curve_rpm != 0 && self.set_curve(None).is_some() {
@@ -338,7 +420,7 @@ impl FanBoost {
     }
 
     pub(crate) fn boosted(&self) -> bool {
-        self.boosted || self.curve_rpm != 0
+        self.boosted || self.release_pending || self.curve_rpm != 0
     }
 }
 
@@ -679,10 +761,13 @@ impl Governor {
         }
     }
 
+    pub(super) fn recent_activity(&self, now_ns: u64) -> bool {
+        self.last_activity_ns != 0 && now_ns.saturating_sub(self.last_activity_ns) < IDLE_RESTORE_NS
+    }
+
     /// Whether the fans should be boosted: while the controller governs a busy GPU.
     pub(crate) fn fans_wanted(&self, now_ns: u64) -> bool {
-        self.maximum_mw != 0 && self.active
-            && now_ns.saturating_sub(self.last_activity_ns) < IDLE_RESTORE_NS
+        self.maximum_mw != 0 && self.active && self.recent_activity(now_ns)
     }
 
     /// One control step with the hotspot temperature, the GPU's current draw (mW) and whether the
