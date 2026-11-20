@@ -2955,6 +2955,9 @@ impl Pair {
             }
         }
     }
+    pub(crate) fn graph_started(&self) -> bool {
+        self.graph_started
+    }
     pub(crate) fn forget_registration(&mut self) {
         self.registered = None;
     }

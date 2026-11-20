@@ -250,9 +250,13 @@ impl crate::g17::Firmware {
         if !packet.is_published() {
             pair.discard_prepared(packet)?;
         }
+        let published = packet.is_published() || pair.graph_started();
         // A failed publication may have quarantined the lent pair, and its owner may have
         // closed while it was lent.
         self.queues.hold_render_slot(usize::from(slot));
+        if published {
+            self.queues.admission.note_published(slot);
+        }
         if let Some((id, generation)) = activation {
             if self.queues.render.pools.activate(id, generation).is_err() {
                 self.primary.state.shared.lose_device_quietly();
