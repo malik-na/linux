@@ -197,12 +197,14 @@ int main(void)
 
 def t6041_v27_admission(root):
     display_h = (root / 'include/linux/soc/apple/display.h').read_text()
-    uuid_define = next(line for line in display_h.splitlines()
-                       if line.startswith('#define APPLE_T6041_DCP_26B123_UUID '))
-    helper = '\n'.join((uuid_define, *(
-        block(display_h, 'static inline bool ' + name + '(') for name in (
-            'apple_t6041_dcp_any_v27_2', 'apple_t6041_dcp_v27_2',
-            'apple_t6041_dcpext_v27_2'))))
+    uuid_defines = [line for line in display_h.splitlines()
+                    if line.startswith('#define APPLE_') and '_DCP_26B123_UUID ' in line]
+    helper_names = ['apple_dcp_image_v27_2', 'apple_t6041_dcp_any_v27_2',
+                    'apple_t6041_dcp_v27_2', 'apple_t6041_dcpext_v27_2']
+    if 'static inline bool apple_t8132_dcp_v27_2(' in display_h:
+        helper_names.append('apple_t8132_dcp_v27_2')
+    helper = '\n'.join((*uuid_defines, *(
+        block(display_h, 'static inline bool ' + name + '(') for name in helper_names)))
     iomfb_h = (root / 'drivers/gpu/drm/apple/iomfb.h').read_text()
     methods_decl = iomfb_h[iomfb_h.index('enum dcpep_method {'):
                            iomfb_h.index('#define IOMFB_MAX_CB')]
