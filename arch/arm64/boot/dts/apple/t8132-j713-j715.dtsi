@@ -131,6 +131,15 @@
 	status = "okay";
 };
 
+/* The SIO itself is described for every M4 Mac in t8132-sio.dtsi. */
+&ps_sio_cpu {
+	status = "okay";
+};
+
+&ps_dpa_p {
+	status = "okay";
+};
+
 /* The J713's full 2560x1664 panel including the notch rows, 224 ppi. */
 &dcp {
 	apple,panel-width-mm = <290>;
@@ -378,6 +387,3 @@
 	/delete-property/ power-domains;
 };
 
-&dart_sio0 {
-	/delete-property/ power-domains;
-};
