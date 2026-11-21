@@ -60,6 +60,7 @@
 
 #include "afk.h"
 #include "av.h"
+#include "cec.h"
 #include "dcp.h"
 #include "dcp-edr.h"
 #include "dcp-panel-adt.h"
@@ -1947,7 +1948,13 @@ static bool dcp_rtk_syslog_mode_set(void *cookie, const char *context, const cha
 	return false;
 }
 
+static bool dcp_rtk_syslog_is_debug(void *cookie, const char *context, const char *message)
+{
+	return dcp_h17p_syslog_is_debug(context, message);
+}
+
 static struct apple_rtkit_ops rtkit_ops = {
+	.syslog_is_debug = dcp_rtk_syslog_is_debug,
 	.crashed = dcp_rtk_crashed,
 	.recv_message = dcp_recv_msg,
 	.recv_message_timed = dcp_recv_msg_timed,
@@ -1963,11 +1970,6 @@ static const struct apple_rtkit_ops link_report_rtkit_ops = {
 	.shmem_setup = dcp_rtk_shmem_setup,
 	.shmem_destroy = dcp_rtk_shmem_destroy,
 };
-
-static bool dcp_rtk_syslog_is_debug(void *cookie, const char *context, const char *message)
-{
-	return dcp_h17p_syslog_is_debug(context, message);
-}
 
 static const struct apple_rtkit_ops external_h17p_rtkit_ops = {
 	.flags = APPLE_RTKIT_COPROC_PLACES_BUFFERS,
@@ -3796,6 +3798,24 @@ static void dcp_t8132_dptx_teardown_log(struct apple_dcp *dcp, u32 port,
 		 le32_to_cpu(READ_ONCE(*ep->txbfr.rptr)), le32_to_cpu(READ_ONCE(*ep->txbfr.wptr)));
 }
 
+/*
+ * A T8132 dcpext lowers only the HPD its connect raised. An answer that comes
+ * after the call timed out is the call's orphan's (see
+ * dcp_dptx_release_locked()).
+ */
+static void dcp_t8132_hpd_low(struct apple_dcp *dcp, u32 port)
+{
+	int ret;
+
+	if (!dptx_service_available(&dcp->dptxport[port]) ||
+	    !READ_ONCE(dcp->dptxport[port].connected))
+		return;
+	ret = dptxport_set_hpd(dcp->dptxport[port].service, false);
+	dcp_t8132_dptx_teardown_log(dcp, port, "set_hpd(0)", ret);
+	if (ret == -ETIMEDOUT)
+		WRITE_ONCE(dcp->t8132_release_late, true);
+}
+
 static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 {
 	int ret;
@@ -3935,6 +3955,12 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 			/* Nothing left to retry for the display that went. */
 			if (dcp->external_native)
 				cancel_delayed_work(&dcp->external_retry_wq);
+			/*
+			 * A T8132 dcpext's replay after a deep sleep stops
+			 * waiting for it (see dcp_t8132_sleep_reconnect()).
+			 */
+			if (dcp_is_t8132_ext(dcp))
+				iomfb_m4_ext_relink_lost(dcp);
 		}
 		WRITE_ONCE(dcp->typec_crtc_off, false);
 		reinit_completion(&dcp->typec_iomfb_hpd_ready);
@@ -3961,20 +3987,12 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 		av_service_disconnect(dcp);
 
 	/*
-	 * A T8132 dcpext lowers only the HPD its connect raised, and, as
-	 * desktop 26.x compact DPTX does, still releases the display when the
-	 * firmware refuses: a refusal must not keep a released tunnel's route.
-	 * An answer that comes after the call timed out is the call's orphan's
-	 * (see dcp_dptx_release_locked()).
+	 * A T8132 dcpext, as desktop 26.x compact DPTX does, still releases the
+	 * display when the firmware refuses its HPD low: a refusal must not keep
+	 * a released tunnel's route.
 	 */
 	if (dcp_is_t8132_ext(dcp)) {
-		if (dptx_service_available(&dcp->dptxport[port]) &&
-		    READ_ONCE(dcp->dptxport[port].connected)) {
-			ret = dptxport_set_hpd(dcp->dptxport[port].service, false);
-			dcp_t8132_dptx_teardown_log(dcp, port, "set_hpd(0)", ret);
-			if (ret == -ETIMEDOUT)
-				WRITE_ONCE(dcp->t8132_release_late, true);
-		}
+		dcp_t8132_hpd_low(dcp, port);
 	} else if (dptx_service_available(&dcp->dptxport[port])) {
 		ret = dptxport_set_hpd(dcp->dptxport[port].service, false);
 		if (ret)
@@ -4411,6 +4429,19 @@ static int dcp_start_desktop_external(struct apple_dcp *dcp, u32 map)
 			d->graph_started |= BIT(AV_AUDIO_ENDPOINT_DESKTOP - 0x20);
 	}
 #endif
+#if IS_ENABLED(CONFIG_DRM_APPLE_CEC)
+	if (IS_ERR_OR_NULL(dcp->avep) &&
+	    dcp->fixed_connector_type == DRM_MODE_CONNECTOR_HDMIA &&
+	    (map & BIT(AV_AUDIO_ENDPOINT_DESKTOP - 0x20))) {
+		ret = dcp_cec_init_avep(dcp);
+		if (ret)
+			dcp_desktop_graph_skip(dcp, AV_AUDIO_ENDPOINT_DESKTOP,
+					       "CEC", "CEC init failed", ret);
+		else if (dcp->avep)
+			d->graph_started |= BIT(AV_AUDIO_ENDPOINT_DESKTOP - 0x20);
+	}
+	dcp_cec_register(dcp);
+#endif
 	ret = dcp_desktop_start_ext_ep(dcp, map, DPTX_HDCP_ENDPOINT,
 				       "DPTXHDCP");
 	if (ret)
@@ -4742,6 +4773,17 @@ int dcp_start(struct platform_device *pdev)
 		if (ret)
 			dev_warn(dcp->dev, "Failed to start AV endpoint: %d", ret);
 		ret = 0;
+	}
+#endif
+#if IS_ENABLED(CONFIG_DRM_APPLE_CEC)
+	if (!dcp_is_ext26(dcp) && !dcp->external_native) {
+		if (IS_ERR_OR_NULL(dcp->avep)) {
+			ret = dcp_cec_init_avep(dcp);
+			if (ret)
+				dev_warn(dcp->dev, "Failed to start AV CEC endpoint: %d\n", ret);
+			ret = 0;
+		}
+		dcp_cec_register(dcp);
 	}
 #endif
 
@@ -6115,6 +6157,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	disable_delayed_work_sync(&dcp->announce_wq);
 	cancel_work_sync(&dcp->external_stop_work);
 	cancel_delayed_work_sync(&dcp->external_stop_retry_wq);
+	dcp_hdmi_disable(dcp);
 	disable_delayed_work_sync(&dcp->hdmi_settle_wq);
 	disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
 	disable_delayed_work_sync(&dcp->link_recovery_wq);
@@ -6125,7 +6168,6 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 		dcp->tb_event_generation = 0;
 	}
 	disable_delayed_work_sync(&dcp->hybrid_wq);
-	dcp_hdmi_disable(dcp);
 }
 
 VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
@@ -6750,6 +6792,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		return;
 	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
 		apple_sleep_v27_unregister(dev);
+	dcp_indicator_release(dcp);
 	dcp_peer_forget(dcp);
 	/*
 	 * Stop the native initializer before looking up its owner, including
@@ -6758,6 +6801,9 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	 */
 	if (dcp->external_native)
 		disable_work_sync(&dcp->external_audio_work);
+#if IS_ENABLED(CONFIG_DRM_APPLE_CEC)
+	dcp_cec_unregister(dcp);
+#endif
 	av_audiosrv_quiesce(dcp);
 	if (READ_ONCE(dcp->ext_dead))
 		return;
@@ -7140,6 +7186,17 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			return ret;
 	}
 
+	/*
+	 * Every address this processor's firmware is given is a DVA it reaches
+	 * through its DART. A processor that names a DART but was left without
+	 * an IOMMU domain (the IOMMU driver did not take it) would get physical
+	 * addresses from the DMA API's direct path, which its DART would then
+	 * translate as DVAs, into whatever those happen to map: refuse it.
+	 */
+	if (of_property_present(dev->of_node, "iommus") && !device_iommu_mapped(dev))
+		return dev_err_probe(dev, -ENODEV,
+				     "no IOMMU domain; not handing the firmware untranslated DMA addresses\n");
+
 	/* Check for "apple,bw-scratch" to avoid probing appledrm with outdated
 	 * device trees. This prevents replacing simpledrm and ending up without
 	 * display.
@@ -7219,6 +7276,17 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	dcp->external = of_device_is_compatible(dev->of_node, "apple,t6030-dcpext");
 	dcp->desktop_external = dcp_desktop_external_node(dev->of_node);
 	dcp->external_native = dcp->external && dcp_t6030_ext_native(dev->of_node);
+	/*
+	 * J714s: the internal panel's processor suspends and resumes asynchronously, not in
+	 * the device list's order. After a deep sleep, its restart and its first frame wait only
+	 * for its suppliers (DARTs, mailbox, power domains) through their device links, not for
+	 * every device that happens to resume before it. The DRM device is a consumer of every
+	 * DCP (apple_drv.c), so it still suspends before this processor and resumes after it.
+	 * The external processors stay in order: their sleep steps reach Type-C, the PHYs and
+	 * the tunnels without device links.
+	 */
+	if (dcp->v27_j714s && dcp->panel_identity && !dcp->external)
+		device_enable_async_suspend(dev);
 	dcp_external_audio_init(dcp);
 	dcp->dev = dev;
 	/*
@@ -7470,6 +7538,13 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	    !of_property_read_u32(dev->of_node, "apple,iomfb-surfaces", &surf_en) &&
 	    surf_en == 0)
 		set_bit(0, dcp->iomfb_surfaces);
+
+	{
+		int ret_ind = dcp_indicator_probe(dcp);
+
+		if (ret_ind)
+			return ret_ind;
+	}
 
 	if (dcp->phy) {
 		int ret;
@@ -8151,6 +8226,7 @@ static int dcp_platform_prepare(struct device *dev)
 }
 
 static void dcp_s2r_dark_finish(struct apple_dcp *dcp);
+static void dcp_v27_dark_replug_owed(struct apple_dcp *dcp);
 
 static void dcp_platform_complete(struct device *dev)
 {
@@ -9316,8 +9392,10 @@ static int dcp_s2r_pm_notify(struct notifier_block *nb, unsigned long action, vo
 {
 	struct apple_dcp *dcp = container_of(nb, struct apple_dcp, s2r_pm_nb);
 
-	if (action == PM_POST_SUSPEND)
+	if (action == PM_POST_SUSPEND) {
 		dcp_s2r_dark_finish(dcp);
+		dcp_v27_dark_replug_owed(dcp);
+	}
 	/*
 	 * A J714s external display processor that has crashed cannot take its sleep calls, and
 	 * the SoC cannot power down around it: the sleep is refused here, before the tasks
@@ -9571,6 +9649,67 @@ bool dcp_s2r_firmware_stopped(struct platform_device *pdev)
 
 #include "dcp-v27-sleep.inc"
 
+/*
+ * A deep sleep powers a T8132 dcpext down whole (iomfb_m4_ext_stop()), and its
+ * firmware starts again from reset after it. Firmware that starts with its
+ * DPTX port still connected brings the link up on hardware the sleep reset,
+ * and crashes (an SError) with any display attached. So, in its deep-sleep
+ * suspend, before A500 while its firmware still runs, its display is released
+ * as an unplug releases it, HPD low first, and its crossbar output is parked.
+ * The cable stays connected: dcp_t8132_sleep_reconnect() connects the display
+ * again.
+ */
+static void dcp_t8132_sleep_release(struct apple_dcp *dcp)
+{
+	if (!dcp_is_t8132_ext(dcp) || pm_suspend_target_state != PM_SUSPEND_MEM)
+		return;
+	dcp_disable_typec_work(dcp, false);
+	/*
+	 * Connected again after the wake: the DRM replay waits for it, its
+	 * connector held from before the HPD low.
+	 */
+	if (dptx_service_available(&dcp->dptxport[0]) &&
+	    READ_ONCE(dcp->dptxport[0].connected))
+		iomfb_m4_ext_relink_expect(dcp);
+	dcp_t8132_hpd_low(dcp, 0);
+	/* Released whatever the firmware answers (dcp_dptx_release_locked()). */
+	dcp_dptx_disconnect(dcp, 0);
+	dcp_typec_route_park(dcp);
+	dcp->t8132_sleep_released = true;
+}
+
+/* After the sleep, or a suspend that failed: the route back, then the link. */
+static void dcp_t8132_sleep_reconnect(struct apple_dcp *dcp)
+{
+	if (!dcp->t8132_sleep_released)
+		return;
+	dcp->t8132_sleep_released = false;
+	dcp_typec_route_unpark(dcp);
+	/*
+	 * A display unplugged from now on (or already) is not waited for: an
+	 * unplug clears the cable and reports the display lost under hpd_mutex
+	 * (dcp_dptx_disconnect_oob()), so one of the two sees the other.
+	 */
+	scoped_guard(mutex, &dcp->hpd_mutex)
+		iomfb_m4_ext_relink_arm(dcp, READ_ONCE(dcp->typec_cable_connected));
+	/* Queues the connect while the cable is still there. */
+	dcp_enable_typec_work(dcp);
+}
+
+/*
+ * Its firmware stopped for the sleep (iomfb_m4_ext_stop()) starts again from
+ * reset: the calls of an earlier teardown that timed out are never answered
+ * now, and its connect after the wake does not wait for them
+ * (dcp_t8132_wait_teardown_answers()).
+ */
+static void dcp_t8132_sleep_stopped(struct apple_dcp *dcp)
+{
+	if (!dcp_is_t8132_ext(dcp) || !dcp->dptxep || !iomfb_m4_ext_stopped(dcp))
+		return;
+	afk_compact_orphans_drop(dcp->dptxep);
+	WRITE_ONCE(dcp->t8132_release_late, false);
+}
+
 static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -9621,11 +9760,17 @@ static int dcp_platform_suspend(struct device *dev)
 	 * (iomfb_m4_suspend()).
 	 */
 	if (iomfb_is_m4(dcp)) {
-		int ret = iomfb_m4_suspend(dcp);
+		int ret;
 
-		if (!ret)
-			device_set_wakeup_path(dev);
-		return ret;
+		dcp_t8132_sleep_release(dcp);
+		ret = iomfb_m4_suspend(dcp);
+		if (ret) {
+			dcp_t8132_sleep_reconnect(dcp);
+			return ret;
+		}
+		dcp_t8132_sleep_stopped(dcp);
+		device_set_wakeup_path(dev);
+		return 0;
 	}
 	if (dcp_is_ext26(dcp) && pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
 		dev_warn(dev, "native26 refuses non-s2idle target %d\n", pm_suspend_target_state);
@@ -9732,8 +9877,12 @@ static int dcp_platform_resume(struct device *dev)
 	if (dcp->s2r_stopped)
 		return dcp_s2r_resume(dcp);
 
-	if (iomfb_is_m4(dcp))
-		return iomfb_m4_resume(dcp);
+	if (iomfb_is_m4(dcp)) {
+		int ret = iomfb_m4_resume(dcp);
+
+		dcp_t8132_sleep_reconnect(dcp);
+		return ret;
+	}
 	if (READ_ONCE(dcp->ext_dead))
 		return 0;
 
