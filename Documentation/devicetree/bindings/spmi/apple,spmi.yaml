@@ -63,6 +63,17 @@ properties:
   "#interrupt-cells":
     const: 2
 
+  apple,response-vector:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 64
+    maximum: 256
+    multipleOf: 64
+    description:
+      Controller vector index for the RX FIFO command-response notification.
+      Peripheral interrupts occupy vectors 0 through N-1, so this also gives
+      the peripheral interrupt count. When omitted, the driver uses the
+      compatible's default (192 for T6000, 256 for other gen-1 controllers).
+
   power-domains:
     maxItems: 1
 
