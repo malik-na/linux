@@ -35,6 +35,7 @@ properties:
           - apple,j700-pmu-rtc
           - apple,t6000-pmu-rtc
           - apple,t6041-pmu-rtc
+          - apple,t8103-pmu-rtc
           - apple,t8112-pmu-rtc
       - items:
           - enum:
