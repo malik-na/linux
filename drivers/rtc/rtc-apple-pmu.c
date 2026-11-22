@@ -74,6 +74,21 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_stowe = {
 	.max_delay = APPLE_PMU_RTC_MAX_DELAY,
 };
 
+/*
+ * M1 (t8103): Sera, laid out as Stowe from its RTC block at 0xd000
+ * (from the ADT spmi-pmu info-rtc* properties; offset in 1/32768 s).
+ */
+static const struct apple_pmu_rtc_hw apple_pmu_rtc_sera = {
+	.control = 0xd000,
+	.counter = 0xd002,
+	.compare = 0xd008,
+	.mask = 0xd00e,
+	.event = 0xd00c,
+	.event_bit = BIT(0),
+	.monitor_bit = BIT(0),
+	.max_delay = APPLE_PMU_RTC_MAX_DELAY,
+};
+
 /* M1 Pro, Max and Ultra (t600x), offset in 1/32768 s */
 static const struct apple_pmu_rtc_hw apple_pmu_rtc_maverick = {
 	.control = 0x1401,
@@ -540,6 +555,7 @@ disable_wakeup:
 static const struct of_device_id apple_pmu_rtc_match[] = {
 	{ .compatible = "apple,j700-pmu-rtc", .data = &apple_pmu_rtc_baku },
 	{ .compatible = "apple,t6041-pmu-rtc", .data = &apple_pmu_rtc_abbey },
+	{ .compatible = "apple,t8103-pmu-rtc", .data = &apple_pmu_rtc_sera },
 	{ .compatible = "apple,t8112-pmu-rtc", .data = &apple_pmu_rtc_stowe },
 	{ .compatible = "apple,t6000-pmu-rtc", .data = &apple_pmu_rtc_maverick },
 	{ }
