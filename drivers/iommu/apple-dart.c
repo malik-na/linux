@@ -5995,9 +5995,9 @@ static void apple_dart_dapf_t8020_read(struct apple_dart *dart,
 }
 
 /*
- * A T8020-layout DART that names its filter window ("dapf") without apple,dapf-ranges:
- * keep what the loader programmed, read back while the DART is powered at probe, to write
- * it back after a sleep. A filter nothing programmed keeps nothing.
+ * A T8020-layout DART (T8020 or T6000) that names its filter window ("dapf") without
+ * apple,dapf-ranges: keep what the loader programmed, read back while the DART is powered
+ * at probe, to write it back after a sleep. A filter nothing programmed keeps nothing.
  */
 static int apple_dart_dapf_t8020_save(struct apple_dart *dart)
 {
@@ -6614,7 +6614,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 	ret = apple_dart_dapf_parse(pdev, dart);
 	if (ret)
 		return ret;
-	if (!dart->dapf_count && dart->hw->type == DART_T8020 &&
+	if (!dart->dapf_count &&
+	    (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000) &&
 	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "dapf")) {
 		/* Read back once the DART is powered, below. */
 		dart->dapf = devm_platform_ioremap_resource_byname(pdev, "dapf");
