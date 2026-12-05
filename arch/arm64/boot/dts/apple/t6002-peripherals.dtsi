@@ -324,9 +324,15 @@
 		#iommu-cells = <1>;
 	};
 
+	/*
+	 * The coprocessor's CPU DART. Its address filter is the page at
+	 * 0x507044000 (ADT dart-ave1 reg[3]), which the bootloader programs.
+	 */
 	ave1_dart0: iommu@507040000 {
 		compatible = "apple,t6000-dart";
-		reg = <0x5 0x07040000 0x0 0x4000>;
+		reg = <0x5 0x07040000 0x0 0x4000>,
+		      <0x5 0x07044000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1038 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys>;
@@ -619,9 +625,15 @@
 		#iommu-cells = <1>;
 	};
 
+	/*
+	 * The coprocessor's CPU DART. Its address filter is die 1's page at
+	 * 0x40d044000 (ADT dart-ave2 reg[3]), which the bootloader programs.
+	 */
 	ave2_dart0: iommu@40d040000 {
 		compatible = "apple,t6000-dart";
-		reg = <0x4 0x0d040000 0x0 0x4000>;
+		reg = <0x4 0x0d040000 0x0 0x4000>,
+		      <0x4 0x0d044000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1028 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_sys_die1>;
@@ -711,9 +723,15 @@
 		#iommu-cells = <1>;
 	};
 
+	/*
+	 * The coprocessor's CPU DART. Its address filter is die 1's page at
+	 * 0x507044000 (ADT dart-ave3 reg[3]), which the bootloader programs.
+	 */
 	ave3_dart0: iommu@507040000 {
 		compatible = "apple,t6000-dart";
-		reg = <0x5 0x07040000 0x0 0x4000>;
+		reg = <0x5 0x07040000 0x0 0x4000>,
+		      <0x5 0x07044000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1 1038 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc1_sys_die1>;
