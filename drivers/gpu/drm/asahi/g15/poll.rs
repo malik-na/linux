@@ -64,6 +64,15 @@ fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     }
 }
 
+/// DIAG: the `aurora-g15/compute` file contents.
+fn compute_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let state = shared.state.lock();
+    match state.as_deref() {
+        Some(firmware) => firmware.write_compute_dump(f),
+        None => Ok(()),
+    }
+}
+
 /// The `aurora-g15/pstate` file contents.
 fn pstate_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let state = shared.state.lock();
@@ -186,11 +195,16 @@ impl Shared {
             dir.read_callback_file(c_str!("pstate"), self.clone(), &pstate_show),
             GFP_KERNEL,
         )?;
+        let compute = KBox::pin_init(
+            dir.read_callback_file(c_str!("compute"), self.clone(), &compute_show),
+            GFP_KERNEL,
+        )?;
         let mut state = self.state.lock();
         let firmware = state.as_deref_mut().ok_or(ENODEV)?;
         firmware.engine.shared = Some(self.clone());
         firmware.engine.debugfs = Some(file);
         firmware.engine.debugfs_pstate = Some(pstate);
+        firmware.engine.debugfs_compute = Some(compute);
         Ok(())
     }
 }
@@ -684,6 +698,73 @@ impl Firmware {
                 e.stage_seen
             );
         }
+    }
+
+    /// DIAG: the compute graph's firmware-owned state, to compare before and after a
+    /// compute kill: pool manager, counter, freelist summary, queue state and info, scheduling
+    /// context, job list, queue scratch head, HardwareData compute activity and Globals.
+    pub(crate) fn write_compute_dump(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use super::fw::initdata::hwdata;
+        use super::object::FwObject;
+        fn words(
+            f: &mut fmt::Formatter<'_>,
+            name: &str,
+            o: &FwObject,
+            start: usize,
+            len: usize,
+        ) -> fmt::Result {
+            write!(f, "{} +{:#x}:", name, start)?;
+            let mut off = 0;
+            while off + 4 <= len {
+                if off % 32 == 0 {
+                    write!(f, "\n  {:05x}:", start + off)?;
+                }
+                match o.r32(start + off) {
+                    Ok(v) => write!(f, " {:08x}", v)?,
+                    Err(_) => write!(f, " ????????")?,
+                }
+                off += 4;
+            }
+            writeln!(f)
+        }
+        let g = &self.graph.compute;
+        words(f, "manager", &g.manager, 0, 0x84)?;
+        words(f, "counter", &g.counter, 0, 0x40)?;
+        words(f, "qstate", &g.qstate, 0, 0x60)?;
+        words(f, "qinfo", &g.qinfo, 0, 0xb4)?;
+        words(f, "sched_ctx", &g.sched_ctx, 0, 0x40)?;
+        words(f, "job_list", &g.job_list, 0, 0x18)?;
+        words(f, "qscratch", &g.qscratch, 0, 0x200)?;
+        let entries = g.freelist.size / 8;
+        let (mut nonzero, mut first_zero, mut last_nonzero) = (0u32, u64::MAX, 0u64);
+        let (mut xor, mut sum) = (0u64, 0u64);
+        for i in 0..entries {
+            let lo = u64::from(g.freelist.r32(8 * i).unwrap_or(0));
+            let hi = u64::from(g.freelist.r32(8 * i + 4).unwrap_or(0));
+            let v = lo | (hi << 32);
+            if v != 0 {
+                nonzero += 1;
+                last_nonzero = i as u64;
+                xor ^= v;
+                sum = sum.wrapping_add(v);
+            } else if first_zero == u64::MAX {
+                first_zero = i as u64;
+            }
+        }
+        writeln!(
+            f,
+            "freelist: entries {} nonzero {} first_zero {} last_nonzero {} xor {:#x} sum {:#x}",
+            entries, nonzero, first_zero, last_nonzero, xor, sum
+        )?;
+        words(f, "freelist", &g.freelist, 0, 0x40)?;
+        if let Some(hw) = self.init.hwdata.as_ref() {
+            words(f, "hwdata.compute", hw, hwdata::COMPUTE_ACTIVITY, 0x140)?;
+        }
+        if let Some(gl) = self.init.globals.as_ref() {
+            words(f, "globals", gl, 0, 0x40)?;
+            words(f, "globals", gl, 0x980, 0x40)?;
+        }
+        Ok(())
     }
 
     /// The `aurora-g15/stats` contents. Scripts parse the keys: keep them stable.
