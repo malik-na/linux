@@ -421,6 +421,8 @@ pub(crate) struct Engine {
     pub(crate) debugfs: Option<Pin<KBox<kernel::debugfs::File<Arc<Shared>>>>>,
     /// The `aurora-g15/pstate` file.
     pub(crate) debugfs_pstate: Option<Pin<KBox<kernel::debugfs::File<Arc<Shared>>>>>,
+    /// DIAG: the `aurora-g15/compute` dump file.
+    pub(crate) debugfs_compute: Option<Pin<KBox<kernel::debugfs::File<Arc<Shared>>>>>,
     scratch: Option<KBox<Scratch>>,
 }
 
@@ -461,6 +463,7 @@ impl Engine {
             prof: Prof::default(),
             debugfs: None,
             debugfs_pstate: None,
+            debugfs_compute: None,
             scratch: None,
         }
     }
