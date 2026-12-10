@@ -20,6 +20,7 @@
 
 	aliases {
 		dcpext0 = &dcpext0;
+		sep = &sep;
 	};
 };
 
@@ -248,6 +249,20 @@
 			};
 		};
 	};
+};
+
+&sep_dart {
+	apple,dma-range = /bits/ 64 <0x10000004000 0x3ff00000>;
+	apple,dma-offset = /bits/ 64 <0x0>;
+	status = "okay";
+};
+
+&sep_mbox {
+	status = "okay";
+};
+
+&sep {
+	status = "okay";
 };
 
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"
